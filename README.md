@@ -1,3 +1,20 @@
+# Notice
+
+This fork fixes several issues left by the original author and aims to follow the
+reference paper as closely as possible:
+
+> Zhu et al. *Solving the many-to-many assignment problem by improving the
+> Kuhn–Munkres algorithm with backtracking.* Theoretical Computer Science,
+> 618:30–41, 2016.
+
+Changes in this fork:
+
+- Removed the matrix transpose that the previous author had introduced.
+- Added the Cardinality Constraint Detection (CCD) function (Theorem 6).
+- Added input validation / condition checks.
+- Removed the clamping of negative matrix values to 0, which produced incorrect
+  results (see Section 5.1, Theorems 4 & 5).
+
 # km_backtrack
 
 Solves the many-to-many assignment problem.

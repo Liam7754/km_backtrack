@@ -7,8 +7,33 @@
 # Copyright (c) 2008 Brian M. Clapper <bmc@clapper.org>, Gael Varoquaux
 # Author: Brian M. Clapper, Gael Varoquaux
 # License: 3-clause BSD
-
 import numpy as np
+
+def _ccd_feasible(task_vector, ability_vector):
+    """
+    Cardinality Constraint Detection (CCD) — Theorem 6, Zhu et al. (2016), 5.2.
+    """
+    
+    remaining_capacity = [int(cap) for cap in ability_vector]
+
+    for agents_needed in (int(demand) for demand in task_vector):
+        if agents_needed <= 0:
+            continue  
+
+        available_agents = sum(1 for cap in remaining_capacity if cap > 0)
+        if agents_needed > available_agents:
+            return False  
+
+        idlest_first = sorted(
+            range(len(remaining_capacity)),
+            key=lambda agent: remaining_capacity[agent],
+            reverse=True,
+        )
+        for agent in idlest_first[:agents_needed]:
+            remaining_capacity[agent] -= 1
+
+    return True
+
 
 def kmb(cost_matrix, ability_vector, task_vector):
     """Solves the many-to-many assignment problem.
@@ -17,7 +42,7 @@ def kmb(cost_matrix, ability_vector, task_vector):
     Kuhn-Munkres algorithm that has been modified to allow backtracking to 
     solve the many-to-many problem.  See:
 
-    Solving the Many to Many assignment problem by improving the Kuhn�Munkres algorithm with backtracking
+    Solving the Many to Many assignment problem by improving the Kuhn�Munkres algorithm with backtracking
     Haibin Zhub, Dongning Liua, , , Siqin Zhanga, Yu Zhuc, Luyao Tengd, Shaohua Tenga
     http://dx.doi.org/10.1016/j.tcs.2016.01.002
 
@@ -72,55 +97,75 @@ def kmb(cost_matrix, ability_vector, task_vector):
 
     5. https://en.wikipedia.org/wiki/Hungarian_algorithm
     """
-    cost_matrix = np.asarray(cost_matrix)
+    cost_matrix = np.asarray(c)
     ability_vector = np.asarray(ability_vector)
     task_vector = np.asarray(task_vector)
 
+    # check dimensions
     if len(cost_matrix.shape) != 2:
         raise ValueError("expected a matrix (2-d array), got a %r array"
                             % (cost_matrix.shape,))
+    
+    # check that the ability_vector and task_vector have the correct lengths
+    if ability_vector.shape[0] != cost_matrix.shape[0]:
+        raise ValueError("ability_vector should have length %d, but has length %d"
+                            % (cost_matrix.shape[0], ability_vector.shape[0]))
+    
+    # check that the task_vector has the correct length
+    if task_vector.shape[0]  != cost_matrix.shape[1]:
+        raise ValueError("task_vector should have length %d, but has length %d"
+                            % (cost_matrix.shape[1], task_vector.shape[0]))
+    
+    # check that all values are non-negative
+    if np.any(ability_vector < 0):
+        raise ValueError("ability_vector should have non-negative values")
+    if np.any(task_vector < 0):
+        raise ValueError("task_vector should have non-negative values")
+    if np.any(cost_matrix < 0):
+        raise ValueError("cost_matrix should have non-negative values")
+    
+    # Cardinality Constraint Detection (CCD) — dieu kien CAN va DU (Theorem 6).
+    if not _ccd_feasible(task_vector, ability_vector):
+        raise ValueError(
+            "no feasible solution exists"
+        )
 
-    # The algorithm expects more columns than rows in the cost matrix.
-    if cost_matrix.shape[1] < cost_matrix.shape[0]:
-        cost_matrix = cost_matrix.T
-        transposed = True
-    else:
-        transposed = False
+    # Degenerate case: no demand at all (sum(L) == 0) means there is nothing to
+    # assign. This is feasible (CCD returns True), but the expanded matrix would
+    # be 0x0 and Step 6's min() would fail on an empty array, so short-circuit
+    # with an empty assignment (cost 0), matching the MCMF solver's behaviour.
+    if task_vector.sum() == 0:
+        empty = np.array([], dtype=int)
+        return (empty, empty)
 
+    # initialize the state of the algorithm
     state = _HungaryBacktrack(cost_matrix, task_vector, ability_vector)
+    step = _step1and2(state)
 
-    # No need to bother with assignments if one of the dimensions
-    # of the cost matrix is zero-length.
-    step = None if 0 in cost_matrix.shape else _step1
-
-    while step is not None:
+    while step:
         step = step(state)
-
-    if transposed:
-        marked = state.marked.T
-    else:
-        marked = state.marked
+    
+    marked = state.marked
     assignments = np.where(marked == 1)
 
-    for i,agent in enumerate(assignments[0]):
-        assignments[0][i] = state.agent_row_lookup[agent]
-    for j,task in enumerate(assignments[1]):
-        if task < task_vector.sum():
-            assignments[1][j] = state.task_column_lookup[task]
-        else:
-            assignments[1][j] = -1
+    # Filter out dummy column assignments (columns >= task_vector.sum())
+    valid = assignments[1] < task_vector.sum()
+    agents = state.agent_row_lookup[assignments[0][valid]]
+    tasks = state.task_column_lookup[assignments[1][valid]]
 
-    return assignments
+    return (agents, tasks)
 
 # Individual steps of the algorithm follow, as a state machine: they return
 # the next step to be taken (function to be called), if any.
 
-def _step1(state):
+def _step1and2(state):
     """Steps 1 and 2 in the Wikipedia page."""
 
     # Step 1: For each row of the matrix, find the smallest element and
-    # subtract it from every element in its row.
-    state.C -= state.C.min(axis=1)[:, np.newaxis]
+    # subtract it from every element in its row and column.
+    state.C -= state.C.min(axis=1, keepdims=True)
+    state.C -= state.C.min(axis=0, keepdims=True)
+
     # Step 2: Find a zero (Z) in the resulting matrix. If there is no
     # starred zero in its row or column, star Z and mark related zeros as unavailable. 
     # Repeat for each element in the matrix.
@@ -145,6 +190,8 @@ def _step3(state):
 
     if marked.sum() < state.C.shape[0]:
         return _step4
+    else:
+        return None
 
 
 def _step4(state):
@@ -234,6 +281,12 @@ def _step5(state):
     state._clear_covers()
     # Erase all prime markings
     state.marked[state.marked == 2] = 0
+    
+    # Rebuild full availability based on current stars
+    state._make_all_available()
+    for i, j in zip(*np.where(state.marked == 1)):
+        state._set_related_availability(i, j, False)
+
     return _step3
 
 
@@ -252,7 +305,11 @@ def _step6(state):
         minval = np.min(minval[state.col_uncovered]) #selects the smallest value that is greater than zero
         state.C[~state.row_uncovered] += minval
         state.C[:, state.col_uncovered] -= minval
-        state.C[np.where(state.C<0)]=0
+        
+        # NOTE: Do NOT clamp negative values to 0 here. Negative elements that
+        # appear after backtracking are valid and do not affect KMB (Zhu et al.,
+        # 2016, Section 5.1, Theorems 4 & 5). Clamping them creates spurious
+        # zeros that get starred, yielding a feasible but non-optimal assignment.
     return _step4
 
 class _HungaryBacktrack(object):
@@ -344,24 +401,30 @@ class _HungaryBacktrack(object):
             """
             self.C = np.repeat(self.C, self.L, axis=1)  #step 1
             self.C = np.repeat(self.C, self.La, axis=0)  #step 2
-            zero_cols = np.ones((self.C.shape[0],self.C.shape[0]-self.C.shape[1]),dtype=int)*(np.max(self.C)+1)
+            
+            zero_cols = np.zeros((self.C.shape[0], abs(self.C.shape[0] - self.C.shape[1])),dtype=int)
             self.C = np.hstack((self.C,zero_cols)) #step 3
 
             self.agent_row_lookup = range(self.m)
             self.task_column_lookup = range(self.n)
-
             self.agent_row_lookup = np.repeat(self.agent_row_lookup,self.La)
             self.task_column_lookup = np.repeat(self.task_column_lookup,self.L)
-
+            
             self.task_columns = {}
             self.agent_rows = {}
 
+            # Create lookup tables for which rows correspond to which agents and which columns correspond to which tasks
+            # This allows us to easily mark related cells as unavailable when we star or prime a cell, so that the same agent can't be assigned to the same task more than once.
+            # For example, if agent 0 can be assigned to 2 tasks, then rows 0 and 1 of the expanded cost matrix correspond to agent 0. 
+            # If we star a cell in row 0 and column 3 (which corresponds to task 1), then we want to mark row 1 and column 3 as unavailable so that we don't assign agent 0 to task 1 again.
             for i,_ in enumerate(self.La): 
                 self.agent_rows[i]=np.where(self.agent_row_lookup==i)
+
             for j,_ in enumerate(self.L):
                 self.task_columns[j]=np.where(self.task_column_lookup==j)
 
-        def _set_related_unavailable(self,row,col):
+
+        def _set_related_availability(self, row, col, is_available):
             """Sets 'related' cells (same agent, same task, just on different columns and rows) to 
             unavailable so that the same agent can't be assigned to the same task more than once.
 
@@ -372,37 +435,24 @@ class _HungaryBacktrack(object):
             if col < len(self.task_column_lookup):  #only run for actual tasks (not the extra zero padded columns)
                 agent = self.agent_row_lookup[row]
                 task = self.task_column_lookup[col]
-
-                related_rows = np.delete(self.agent_rows[agent],np.where(self.agent_rows[agent]==row)[1]) #the related rows, excluding the current row
-                related_cols = np.delete(self.task_columns[task],np.where(self.task_columns[task]==col)[1]) #the related cols, excluding the current col
-                for i in related_rows:
-                    for j in related_cols:
-                        if self.marked[i,j]!=1:
-                            self.available[i,j] = False
+                related_rows = self.agent_rows[agent]
+                related_cols = self.task_columns[task]
+                self.available[related_rows[0][0]:related_rows[0][-1]+1, related_cols[0][0]:related_cols[0][-1]+1] = is_available
 
         def _make_all_available(self):
             self.available[:,:] = True
-            
-        def _set_related_available(self,row,col):
-
-            if col < len(self.task_column_lookup):  #only run for actual tasks (not the extra zero padded columns)
-                agent = self.agent_row_lookup[row]
-                task = self.task_column_lookup[col]
-                related_rows = self.agent_rows[agent] #the related rows
-                related_cols = self.task_columns[task] #the related cols
-                self.available[related_rows[0][0]:related_rows[0][-1]+1,related_cols[0][0]:related_cols[0][-1]+1] = True
 
         def _star(self,i,j):
             self.marked[i,j]=1
-            self._set_related_unavailable(i,j)
+            self._set_related_availability(i, j, False)
 
         def _unstar(self,i,j):
-            state.marked[i, j] = 0
-            state._set_related_available(i, j)
+            self.marked[i, j] = 0
+            self._set_related_availability(i, j, True)
 
         def _prime(self,i,j):
             self.marked[i,j]=2
-            self._set_related_unavailable(i,j)
+            self._set_related_availability(i, j, False)
 
 
 if __name__ == "__main__":
@@ -418,6 +468,6 @@ if __name__ == "__main__":
     #        cost += np.max(c)
     #    else:
     #        cost += c[agent,task]
-    print "Cost:", cost
-    print zip(agents,tasks)
+    print("Cost:", cost)
+    print(list(zip(agents,tasks)))
 
